@@ -1,0 +1,45 @@
+{
+  "name": "opencode-auto-guard",
+  "version": "0.1.0",
+  "description": "Auto-approve permissions in opencode with an agent-aware, intent-aware safety guard.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "permissions",
+    "auto-mode",
+    "guardrail"
+  ],
+  "license": "MIT",
+  "author": "stommydx",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stommydx/opencode-auto-guard.git"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build"
+  },
+  "devDependencies": {
+    "@opencode-ai/plugin": "^1.4.7",
+    "@opencode-ai/sdk": "^1.4.7",
+    "@types/bun": "^1.1.0",
+    "typescript": "^5.6.0"
+  }
+}

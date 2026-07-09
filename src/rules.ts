@@ -144,7 +144,8 @@ export function touchesSensitivePath(command: string): boolean {
     .slice(1)
     .filter((tok) => tok !== "" && !tok.startsWith("-"))
     .some((tok) => {
-      const bare = tok.replace(/^['"]|['"]$/g, "");
+      // Strip quoting and curl's @file / key=@file upload prefixes.
+      const bare = tok.replace(/^['"]|['"]$/g, "").replace(/^(?:[\w.-]+)?=?@/, "");
       // Also catch ref-prefixed reads like `git show HEAD:.env`.
       const afterColon = bare.includes(":") ? bare.slice(bare.lastIndexOf(":") + 1) : undefined;
       return isSensitivePath(bare) || (afterColon !== undefined && isSensitivePath(afterColon));
@@ -193,6 +194,29 @@ export function isSafeBash(command: string | undefined): boolean {
       return false;
   }
   return true;
+}
+
+/**
+ * True for a pure, single-statement append to a secret file
+ * (`echo 'DEBUG=true' >> .env`, `printf ... >> .env`). Structurally the bash
+ * twin of an append-only diff: it cannot destroy or move an existing value,
+ * so it can be judged on intent instead of hard-blocked. Anything with
+ * chaining, substitution, env expansion, truncation (single `>`), or input
+ * redirection disqualifies.
+ *
+ * This exists because the edit tool must read a file before editing it, and
+ * secret reads are blocked — so a blind edit-tool change to .env produces
+ * garbage (observed live). A literal `>>` append is the one write the agent
+ * can compose correctly without seeing the file.
+ */
+export function isSensitiveAppend(command: string | undefined): boolean {
+  if (!command) return false;
+  const cmd = command.trim();
+  if (/[|;&<`]|\$\(|\$\w|\$\{/.test(cmd)) return false;
+  const m = cmd.match(/^(?:echo|printf)\s+.+?\s*>>\s*(\S+)$/);
+  if (!m) return false;
+  if ((cmd.match(/>/g) ?? []).length !== 2) return false; // exactly the one >>
+  return m[1] !== undefined && isSensitivePath(m[1]);
 }
 
 /**

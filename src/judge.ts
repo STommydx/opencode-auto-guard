@@ -63,6 +63,25 @@ const CATEGORY_GUIDANCE: Record<JudgeCategory, string> = {
 /** Diffs can be large; the judge needs the shape, not every byte. */
 const MAX_DIFF_CHARS = 4000;
 
+/**
+ * Redact values on unchanged/removed lines of a secrets-file diff before it
+ * reaches the judge model. The edit tool computes diffs from real file
+ * content, so context lines carry live secret values (observed live) —
+ * forwarding them would leak the very values this policy protects. ADDED
+ * lines stay verbatim: they are the new content under judgment, and the
+ * guidance already says to deny opaque values the request never mentioned.
+ */
+export function redactDiffValues(diff: string): string {
+  return diff
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+") || line.startsWith("@@") || line.startsWith("---") || line.startsWith("+++"))
+        return line;
+      return line.replace(/^([ -][^=\n]*=).+$/, "$1<redacted>");
+    })
+    .join("\n");
+}
+
 export function buildJudgePrompt(
   op: Operation,
   intent: string,
@@ -81,8 +100,9 @@ export function buildJudgePrompt(
     target,
   ];
   if (op.diff) {
+    const redacted = category === "secret-append" ? redactDiffValues(op.diff) : op.diff;
     const diff =
-      op.diff.length > MAX_DIFF_CHARS ? `${op.diff.slice(0, MAX_DIFF_CHARS)}\n...(truncated)` : op.diff;
+      redacted.length > MAX_DIFF_CHARS ? `${redacted.slice(0, MAX_DIFF_CHARS)}\n...(truncated)` : redacted;
     lines.push("", "Proposed change (unified diff):", diff);
   }
   const guidance = CATEGORY_GUIDANCE[category];

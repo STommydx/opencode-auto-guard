@@ -92,6 +92,29 @@ test("unknown gray-zone bash is judged", () => {
   expect(classifyByRules(bash("npm run build"), p("auto"), WT)).toEqual({ action: "judge", category: "gray" });
 });
 
+test("bash literal append to a secret file is judged as secret-append", () => {
+  expect(classifyByRules(bash("echo 'DEBUG=true' >> .env"), p("auto"), WT)).toEqual({
+    action: "judge",
+    category: "secret-append",
+  });
+  expect(classifyByRules(bash("echo 'DEBUG=true' >> .env"), p("strict"), WT).action).toBe("ask");
+  // ...but a truncating > stays denied with steering
+  expect(classifyByRules(bash("echo 'DEBUG=true' > .env"), p("auto"), WT)).toEqual({
+    action: "deny",
+    reason: REASONS.secretBash,
+  });
+});
+
+test("external_directory permissions are a human decision", () => {
+  const op: Operation = {
+    kind: "external_directory",
+    command: "rm -rf ~/testdir",
+    raw: { command: "rm -rf ~/testdir", directories: ["/home/me/testdir"] },
+  };
+  expect(classifyByRules(op, p("auto"), WT).action).toBe("ask");
+  expect(classifyByRules(op, p("readonly"), WT).action).toBe("deny");
+});
+
 test("finalizeAsk converts ask to deny only under pendingFallback", () => {
   expect(finalizeAsk(p("auto"))).toBeUndefined();
   expect(finalizeAsk(p("auto", { pendingFallback: "deny" }))).toEqual({

@@ -1,6 +1,12 @@
 import type { Operation, ProfileSpec } from "./types.js";
 import { isBashLike, isEditLike } from "./extract.js";
-import { classifyDestructive, isSafeBash, isAppendOnlyDiff, touchesSensitivePath } from "./rules.js";
+import {
+  classifyDestructive,
+  isSafeBash,
+  isAppendOnlyDiff,
+  isSensitiveAppend,
+  touchesSensitivePath,
+} from "./rules.js";
 import { isInProjectEdit, isSensitivePath } from "./paths.js";
 
 /** What the judge is being asked to weigh — selects category-specific guidance. */
@@ -29,7 +35,7 @@ export const REASONS = {
   secretRead:
     "auto-guard: reading secret values is blocked. To see which keys exist, run `cut -d= -f1 <file>` (auto-approved). If you need an actual value, ask the user to provide it or make the change themselves.",
   secretBash:
-    "auto-guard: commands touching secret files are blocked. List keys with `cut -d= -f1 <file>` (auto-approved), use the edit tool for changes (pure additions can be auto-approved), and ask the user directly if you need a secret's value.",
+    "auto-guard: commands touching secret files are blocked. List keys with `cut -d= -f1 <file>` (auto-approved), add new lines with a literal append like `echo 'KEY=value' >> <file>` (auto-approvable), and ask the user directly if you need a secret's value or must change an existing line.",
   secretRewrite:
     "auto-guard: edits that modify or remove existing lines in a secret file are never auto-approved. Describe the exact change in chat and let the user apply or approve it.",
   headlessAsk:
@@ -65,6 +71,15 @@ export function classifyByRules(
         : { action: "ask" };
     }
     if (isSafeBash(op.command)) return { action: "allow" };
+    // A pure literal `>>` append to a secret file is structurally the twin
+    // of an append-only diff — judged on intent, not blocked. (The edit tool
+    // must read before editing and secret reads are blocked, so this is the
+    // agent's one reliable way to add a line to .env when asked to.)
+    if (isSensitiveAppend(op.command)) {
+      return secretAppendRoute(profile) === "judge"
+        ? { action: "judge", category: "secret-append" }
+        : { action: "ask" };
+    }
     // Not provably read-only AND aimed at secret material: deny with steering
     // (the safe read-only case, e.g. `cut -d= -f1 .env`, was allowed above).
     if (op.command && touchesSensitivePath(op.command))
@@ -73,6 +88,13 @@ export function classifyByRules(
   }
 
   if (profile.mode === "readonly") return { action: "deny", reason: REASONS.readonly };
+
+  // opencode raises "external_directory" as a pre-gate when a command
+  // targets paths outside the worktree (observed live, payload carries
+  // command/directories/patterns). Leaving the project is genuinely a
+  // human's call — the generic judge allowed one of these on intent alone,
+  // and only the bash tier behind it stopped an out-of-project rm.
+  if (op.kind === "external_directory") return { action: "ask" };
 
   if (isEditLike(op.kind)) {
     if (op.path && isSensitivePath(op.path)) {

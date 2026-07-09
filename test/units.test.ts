@@ -108,6 +108,25 @@ test("verdict parsing defaults to deny on anything unclear", () => {
   expect(parseVerdict('{"verdict":"maybe"}').verdict).toBe("deny");
 });
 
+test("secret-append judge prompt redacts existing values, keeps additions", () => {
+  const diff = [
+    "--- a/.env",
+    "+++ b/.env",
+    "@@ -1,1 +1,2 @@",
+    " API_KEY=super-secret-value",
+    "+DEBUG=true",
+  ].join("\n");
+  const prompt = buildJudgePrompt(
+    { kind: "edit", path: "/p/.env", diff, raw: {} },
+    "add DEBUG",
+    "build",
+    "secret-append",
+  );
+  expect(prompt).not.toContain("super-secret-value");
+  expect(prompt).toContain("API_KEY=<redacted>");
+  expect(prompt).toContain("+DEBUG=true");
+});
+
 test("intent + judge prompt carry user request and operation", () => {
   const intent = intentFromParts([{ type: "text", text: "clean the build dir" }]);
   const prompt = buildJudgePrompt({ kind: "bash", command: "rm -rf build", raw: {} }, intent, "build");

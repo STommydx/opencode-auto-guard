@@ -45,6 +45,7 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   const store = new SessionStore();
   const verdictCache = new Map<string, Verdict>();
   const decided = new Set<string>(); // permission IDs already answered — avoid double replies
+  const seenEventTypes = new Set<string>(); // for the "what event types actually flow through" trace
   let cfg: AutoGuardConfig = resolveConfig(undefined, process.env);
 
   async function refreshConfig(): Promise<void> {
@@ -113,6 +114,18 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
     },
 
     event: async ({ event }) => {
+      // Unconditional: log every distinct event type we ever see, once each,
+      // so we can tell "event hook never fires" apart from "fires, but never
+      // with a permission-shaped type" — deduped so this can't flood the file.
+      if (!seenEventTypes.has(event.type)) {
+        seenEventTypes.add(event.type);
+        fileLog("event seen (first time) ->", event.type);
+      }
+
+      if (/permission/i.test(event.type)) {
+        fileLog("permission-shaped event ->", JSON.stringify(event));
+      }
+
       if (event.type === "session.deleted") {
         const id = (event as { properties?: { info?: { id?: string } } }).properties?.info?.id;
         if (id) store.delete(id);

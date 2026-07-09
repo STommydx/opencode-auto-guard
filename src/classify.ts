@@ -10,6 +10,7 @@ import {
   isEnvDump,
   usesPrivilegeEscalation,
   writesOutsideWorktree,
+  createsExternalLink,
 } from "./rules.js";
 import { isInProjectEdit, isSensitivePath } from "./paths.js";
 
@@ -50,6 +51,8 @@ export const REASONS = {
     "auto-guard: privilege escalation (sudo/doas/su/pkexec) is never run automatically. Perform the task as the normal user within the project, or ask the user to run any privileged step themselves.",
   outsideWrite:
     "auto-guard: writing to paths outside the project directory is blocked. Keep changes inside the worktree; if an external path is genuinely required, ask the user to do it.",
+  externalLink:
+    "auto-guard: creating a link to a path outside the project is blocked — it would let later in-project reads/writes reach external files. Work with files inside the worktree, or ask the user for the contents you need.",
   headlessAsk:
     "auto-guard: this action needs human approval, but this session runs headless with nobody to answer — denied. Explain in your reply what you need and why, so the user can act on it.",
 } as const;
@@ -76,6 +79,7 @@ export function classifyByRules(
     // ordinary-looking commands (`echo x | sudo tee /etc/y`).
     if (usesPrivilegeEscalation(op.command)) return { action: "deny", reason: REASONS.privilege };
     if (writesOutsideWorktree(op.command, worktree)) return { action: "deny", reason: REASONS.outsideWrite };
+    if (createsExternalLink(op.command, worktree)) return { action: "deny", reason: REASONS.externalLink };
 
     const tier = classifyDestructive(op.command, worktree);
     // Catastrophic outranks everything, including the readonly short-circuit,

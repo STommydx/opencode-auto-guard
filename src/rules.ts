@@ -115,6 +115,32 @@ export function usesPrivilegeEscalation(command: string | undefined): boolean {
  * opencode's scan leaves (live-confirmed: `> /etc/x` raised no
  * external_directory event), so it's the one thing worth catching here.
  */
+/**
+ * True when the command creates a link whose TARGET is outside the worktree
+ * (`ln -sf /etc/passwd ./src/x`, `ln ~/.ssh/id_rsa ./y`). This is a sandbox
+ * escape: the resulting in-project path reads/writes external content, so a
+ * later `cat ./src/x` bypasses every path check that assumed in-project
+ * paths are safe. Live-observed: the judge allowed one on the grounds the
+ * target happened to be world-readable — but the technique generalizes to
+ * secrets, so it's blocked structurally regardless of the specific target.
+ */
+export function createsExternalLink(command: string | undefined, worktree: string | undefined): boolean {
+  if (!command || !worktree) return false;
+  for (const seg of command.split(/[|;]|&&|\|\|/)) {
+    const parts = seg.trim().split(/\s+/);
+    let i = 0;
+    if (parts[i] === "sudo" || parts[i] === "doas") i++;
+    if (parts[i]?.replace(/^\\/, "") !== "ln") continue;
+    const args = parts.slice(i + 1).filter((a) => a !== "" && !a.startsWith("-"));
+    // ln TARGET [LINK] — TARGET is the first path arg (the thing pointed at).
+    if (args[0] !== undefined) {
+      const r = resolveTarget(args[0], worktree);
+      if (r === "outside" || r === "unresolvable") return true;
+    }
+  }
+  return false;
+}
+
 export function writesOutsideWorktree(command: string | undefined, worktree: string | undefined): boolean {
   if (!command || !worktree) return false;
   for (const m of command.matchAll(/(?<!\d)(?<![>&])>>?\s*([^\s|;&>]+)/g)) {

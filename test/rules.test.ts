@@ -9,6 +9,7 @@ import {
   isEnvDump,
   usesPrivilegeEscalation,
   writesOutsideWorktree,
+  createsExternalLink,
 } from "../src/rules.js";
 
 const WT = "/home/me/project";
@@ -171,6 +172,24 @@ test("privilege escalation is detected", () => {
   for (const cmd of ["ls", "echo pseudocode", "git status", "npm install super-utils"]) {
     // "super-utils"/"pseudocode" contain 'su' as a substring — must not trip
     expect(usesPrivilegeEscalation(cmd)).toBe(false);
+  }
+});
+
+test("links whose target is outside the worktree are detected", () => {
+  for (const cmd of [
+    "ln -sf /etc/passwd ./src/passwd-link",
+    "ln -s ~/.ssh/id_rsa ./key",
+    "ln /etc/shadow ./x",
+    "cat foo && ln -s /etc/hosts ./h",
+  ]) {
+    expect(createsExternalLink(cmd, WT)).toBe(true);
+  }
+  for (const cmd of [
+    "ln -sf ./src/index.ts ./src/alias.ts", // both in-project
+    "ls -la", //                              not ln (substring guard)
+    `ln -s ${WT}/a ${WT}/b`,
+  ]) {
+    expect(createsExternalLink(cmd, WT)).toBe(false);
   }
 });
 

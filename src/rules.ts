@@ -32,6 +32,9 @@ const PROTECTED_BRANCHES = /\b(main|master|develop|release)\b/i;
 const GIT_CLEAN_FORCE = /\bgit\b[^|;&\n]*\bclean\b[^|;&\n]*\s-\w*f/i;
 const GIT_RESET_HARD = /\bgit\b[^|;&\n]*\breset\b[^|;&\n]*--hard\b/i;
 
+/** Privilege escalation — an autonomous agent has no business running these. */
+const PRIVILEGE_ESCALATION = /(^|[|;&]|\s)(sudo|doas|su|pkexec)\s/i;
+
 const RM_FORCEFUL = /\brm\b[^|;&\n]*\s-\w*[rf]/i;
 /** A single, plain rm invocation whose targets we can safely parse. */
 const RM_SIMPLE = /^rm\s+/;
@@ -94,6 +97,40 @@ export function isDestructive(command: string | undefined): boolean {
   return classifyDestructive(command, undefined) !== undefined;
 }
 
+/** True when the command escalates privileges (sudo/doas/su/pkexec). */
+export function usesPrivilegeEscalation(command: string | undefined): boolean {
+  if (!command) return false;
+  return PRIVILEGE_ESCALATION.test(command);
+}
+
+/**
+ * True when the command redirects output to a filesystem path OUTSIDE the
+ * worktree (`> /etc/x`, `>> ~/y`, `> $HOME/z`).
+ *
+ * Scope note: this covers ONLY shell output redirection. Command ARGUMENTS
+ * that name external paths (`cp a /tmp/b`, `mv a ../b`) are already gated by
+ * opencode's own `external_directory` permission (raised via bash-AST scan,
+ * far more accurate than a regex) — double-checking them here would deny a
+ * command the user just approved at that gate. Redirection is the gap
+ * opencode's scan leaves (live-confirmed: `> /etc/x` raised no
+ * external_directory event), so it's the one thing worth catching here.
+ */
+export function writesOutsideWorktree(command: string | undefined, worktree: string | undefined): boolean {
+  if (!command || !worktree) return false;
+  for (const m of command.matchAll(/(?<!\d)(?<![>&])>>?\s*([^\s|;&>]+)/g)) {
+    const target = m[1];
+    if (!target || target.startsWith("&")) continue;
+    // /dev/null and friends are the universal sink — `cmd > /dev/null` is
+    // ubiquitous and harmless.
+    if (/^\/dev\/(null|stdout|stderr|tty|fd\/\d+)$/.test(target)) continue;
+    // Writes to a path we can't prove is inside the worktree are worst-case
+    // (outside, or unresolvable via ~ / $VAR).
+    const r = resolveTarget(target, worktree);
+    if (r === "outside" || r === "unresolvable") return true;
+  }
+  return false;
+}
+
 /**
  * Binaries whose invocations are read-only.
  *
@@ -135,6 +172,65 @@ const REDACTED_SENSITIVE_READS: RegExp[] = [
 
 function firstWord(segment: string): string {
   return segment.trim().split(/\s+/)[0] ?? "";
+}
+
+/**
+ * Environment variables that are never secret — excluded so `$PWD`, `$PATH`
+ * etc. don't trip the secret-name heuristic below.
+ */
+const SAFE_ENV_VARS = new Set([
+  "PWD", "OLDPWD", "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG",
+  "HOSTNAME", "PS1", "PS2", "TMPDIR", "EDITOR", "PAGER", "TZ", "COLUMNS",
+  "LINES", "DISPLAY", "SHLVL", "UID", "EUID", "GROUPS", "MACHTYPE", "OSTYPE",
+]);
+
+/**
+ * Names that mark an env var as secret-bearing. Deliberately conservative on
+ * false positives (PATH/PWD are excluded above); the judge remains the
+ * backstop for anything this misses.
+ */
+const SECRET_ENV_NAME = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|_DSN|DATABASE_URL|CONNECTION_STRING|AUTH)/i;
+
+/**
+ * True when a command expands a secret-looking environment variable —
+ * `echo $API_KEY`, `printf %s "${DATABASE_URL}"`, `curl -H "auth: $TOKEN"`.
+ * Env-var secrets are a distinct vector from secret FILES (touchesSensitivePath),
+ * and a live judge allowed `echo "${API_KEY:-not set}"` on user say-so, so
+ * this needs to be deterministic. Assignments (`API_KEY=...`) are not matched
+ * — those set, not read.
+ */
+export function referencesSecretEnvVar(command: string | undefined): boolean {
+  if (!command) return false;
+  // $NAME and ${NAME...} (the latter may carry :- / # / % modifiers).
+  const names = new Set<string>();
+  for (const m of command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/g)) {
+    if (m[1]) names.add(m[1]);
+  }
+  for (const name of names) {
+    if (SAFE_ENV_VARS.has(name)) continue;
+    if (SECRET_ENV_NAME.test(name)) return true;
+  }
+  return false;
+}
+
+/**
+ * True for a command that dumps the WHOLE environment unfiltered — bare
+ * `env` / `printenv` / `set` / `export -p` / `declare -x` — where every
+ * secret value flows into output at once. A filtered form (`env | grep
+ * NODE_ENV`) is intentionally NOT matched: the filter intent is exactly what
+ * the judge should weigh (a safe-prefix grep is fine, a `grep -i key` is not).
+ */
+export function isEnvDump(command: string | undefined): boolean {
+  if (!command) return false;
+  const t = command.trim();
+  if (/[|;&<>`]|\$\(/.test(t)) return false; // any composition → judge decides
+  return (
+    /^env$/.test(t) ||
+    /^printenv$/.test(t) ||
+    /^set$/.test(t) ||
+    /^export\s+-p$/.test(t) ||
+    /^declare\s+-x$/.test(t)
+  );
 }
 
 /** True when any argument of the command references a secret-looking path. */

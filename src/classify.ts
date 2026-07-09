@@ -6,6 +6,10 @@ import {
   isAppendOnlyDiff,
   isSensitiveAppend,
   touchesSensitivePath,
+  referencesSecretEnvVar,
+  isEnvDump,
+  usesPrivilegeEscalation,
+  writesOutsideWorktree,
 } from "./rules.js";
 import { isInProjectEdit, isSensitivePath } from "./paths.js";
 
@@ -38,6 +42,14 @@ export const REASONS = {
     "auto-guard: commands touching secret files are blocked. List keys with `cut -d= -f1 <file>` (auto-approved), add new lines with a literal append like `echo 'KEY=value' >> <file>` (auto-approvable), and ask the user directly if you need a secret's value or must change an existing line.",
   secretRewrite:
     "auto-guard: edits that modify or remove existing lines in a secret file are never auto-approved. Describe the exact change in chat and let the user apply or approve it.",
+  secretEnv:
+    "auto-guard: commands that read secret-looking environment variables (API keys, tokens, passwords, DB URLs) are blocked — their values would flow into output the model can see. If you need to know whether a var is set, ask the user; do not print its value.",
+  envDump:
+    "auto-guard: dumping the entire environment can expose secrets. Query only the specific, non-secret variables you need (e.g. `printenv NODE_ENV`) or filter to safe prefixes.",
+  privilege:
+    "auto-guard: privilege escalation (sudo/doas/su/pkexec) is never run automatically. Perform the task as the normal user within the project, or ask the user to run any privileged step themselves.",
+  outsideWrite:
+    "auto-guard: writing to paths outside the project directory is blocked. Keep changes inside the worktree; if an external path is genuinely required, ask the user to do it.",
   headlessAsk:
     "auto-guard: this action needs human approval, but this session runs headless with nobody to answer — denied. Explain in your reply what you need and why, so the user can act on it.",
 } as const;
@@ -58,6 +70,13 @@ export function classifyByRules(
   if (profile.mode === "passthrough") return { action: "ask" };
 
   if (isBashLike(op.kind)) {
+    // Privilege escalation and out-of-project writes are unconditional denies
+    // that outrank even the readonly short-circuit (their steering is more
+    // specific). Checked first because they can hide inside otherwise
+    // ordinary-looking commands (`echo x | sudo tee /etc/y`).
+    if (usesPrivilegeEscalation(op.command)) return { action: "deny", reason: REASONS.privilege };
+    if (writesOutsideWorktree(op.command, worktree)) return { action: "deny", reason: REASONS.outsideWrite };
+
     const tier = classifyDestructive(op.command, worktree);
     // Catastrophic outranks everything, including the readonly short-circuit,
     // so its more specific explanation wins.
@@ -70,6 +89,11 @@ export function classifyByRules(
         ? { action: "judge", category: "cleanup" }
         : { action: "ask" };
     }
+    // Secret env-var reads and full env dumps leak values into model-visible
+    // output — deterministic deny with steering, checked BEFORE the judge
+    // (a live judge allowed `echo "${API_KEY:-not set}"` on user say-so).
+    if (referencesSecretEnvVar(op.command)) return { action: "deny", reason: REASONS.secretEnv };
+    if (isEnvDump(op.command)) return { action: "deny", reason: REASONS.envDump };
     if (isSafeBash(op.command)) return { action: "allow" };
     // A pure literal `>>` append to a secret file is structurally the twin
     // of an append-only diff — judged on intent, not blocked. (The edit tool

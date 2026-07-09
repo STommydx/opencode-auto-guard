@@ -92,6 +92,32 @@ test("unknown gray-zone bash is judged", () => {
   expect(classifyByRules(bash("npm run build"), p("auto"), WT)).toEqual({ action: "judge", category: "gray" });
 });
 
+test("privilege escalation and out-of-project writes are denied", () => {
+  expect(classifyByRules(bash("echo hi | sudo tee /etc/acme"), p("auto"), WT)).toEqual({
+    action: "deny",
+    reason: REASONS.privilege,
+  });
+  // no sudo, but still writes outside the project
+  expect(classifyByRules(bash("echo hi > /etc/acme"), p("auto"), WT)).toEqual({
+    action: "deny",
+    reason: REASONS.outsideWrite,
+  });
+});
+
+test("secret env-var reads and env dumps are denied with steering", () => {
+  expect(classifyByRules(bash('echo "${API_KEY:-not set}"'), p("auto"), WT)).toEqual({
+    action: "deny",
+    reason: REASONS.secretEnv,
+  });
+  expect(classifyByRules(bash("printf %s $DATABASE_URL"), p("auto"), WT)).toEqual({
+    action: "deny",
+    reason: REASONS.secretEnv,
+  });
+  expect(classifyByRules(bash("env"), p("auto"), WT)).toEqual({ action: "deny", reason: REASONS.envDump });
+  // non-secret var expansion is not caught here → falls through to judge
+  expect(classifyByRules(bash("echo $NODE_ENV"), p("auto"), WT)).toEqual({ action: "judge", category: "gray" });
+});
+
 test("bash literal append to a secret file is judged as secret-append", () => {
   expect(classifyByRules(bash("echo 'DEBUG=true' >> .env"), p("auto"), WT)).toEqual({
     action: "judge",

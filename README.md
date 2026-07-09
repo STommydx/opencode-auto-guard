@@ -151,7 +151,7 @@ requests never even reach the plugin:
 | `judgeModel` | `"inherit"` \| `{providerID, modelID}` | `"inherit"` | Model the judge uses. `inherit` reuses the acting session's model. |
 | `onError` | `"deny"` \| `"ask"` | `"deny"` | What to do when the judge cannot run. |
 | `includeHistory` | boolean | `false` | Reserved: add recent tool history to judge context (cost lever). |
-| `debug` | boolean | `false` | Log decisions and raw permission metadata to stderr. |
+| `debug` | boolean | `false` | Log decisions and raw permission metadata to `~/.config/opencode/auto-guard-debug.log` (not stderr — see Local development). |
 | `profiles` | `Record<agent, {mode}>` | see above | Per-agent mode. |
 
 Missing or unreadable config files (including invalid JSON) are treated as
@@ -180,13 +180,19 @@ cat > ~/.config/opencode/auto-guard.json <<'JSON'
 JSON
 
 # sanity check the plugin actually loads and reads the file:
-opencode debug config 2>&1 | grep '\[auto-guard\]'
+rm -f ~/.config/opencode/auto-guard-debug.log
+opencode debug config >/dev/null 2>&1
+cat ~/.config/opencode/auto-guard-debug.log
+# expect: "factory invoked...", "config resolved; enabled = true ...", "loaded; enabled = true"
 ```
 
 `judgeModel: "inherit"` is the zero-config default, but the judge only runs for
-the gray zone — set `debug: true` and watch `~/.local/share/opencode/log/opencode.log`
+the gray zone — set `debug: true` and watch `~/.config/opencode/auto-guard-debug.log`
 to see which tier each request lands in, then tune the rules or profiles to
-taste.
+taste. Debug output intentionally does **not** use `console.error`: opencode's
+TUI owns the terminal (alternate screen buffer / raw mode), and raw stderr
+writes from a plugin visibly corrupt its rendering — confirmed the hard way.
+File-only logging avoids that entirely.
 
 ## Caveats
 

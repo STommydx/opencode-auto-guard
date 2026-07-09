@@ -45,7 +45,9 @@ export function extractOperation(input: {
     pickString(md, ["filePath", "path", "file", "filepath", "target"]) ??
     (!isBashLike(input.type) ? pattern : undefined);
 
-  return { kind: input.type, command, path, raw: md };
+  const diff = pickString(md, ["diff", "patch"]);
+
+  return { kind: input.type, command, path, diff, raw: md };
 }
 
 export function isBashLike(kind: string): boolean {

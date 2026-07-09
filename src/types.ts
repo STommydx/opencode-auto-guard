@@ -16,7 +16,32 @@ export type ModelRef = { providerID: string; modelID: string };
  */
 export type ProfileMode = "auto" | "strict" | "readonly" | "passthrough";
 
-export type ProfileSpec = { mode: ProfileMode };
+export type ProfileSpec = {
+  mode: ProfileMode;
+  /**
+   * In-project destructive commands (rm -rf build, git clean -f, git reset
+   * --hard, force-push to a non-protected branch). Default: auto → "judge"
+   * (intent decides — "clean the build dir" should just work), strict → "ask".
+   */
+  cleanup?: "judge" | "ask";
+  /**
+   * Append-only edits to secret files (a .env diff that only ADDS lines).
+   * Default: auto → "judge", strict → "ask".
+   */
+  secretAppend?: "judge" | "ask";
+  /**
+   * Edits that modify or remove existing lines in a secret file. Rare and
+   * high-stakes — never auto-approved. Default: "ask" (human decides);
+   * "deny" for unattended use.
+   */
+  secretRewrite?: "ask" | "deny";
+  /**
+   * What to do with a final "ask" outcome. "deny" converts it into an
+   * explained rejection — for headless workers where nobody can answer a
+   * pending prompt and an unanswered permission blocks the turn forever.
+   */
+  pendingFallback?: "ask" | "deny";
+};
 
 export interface AutoGuardConfig {
   /** Master switch. Defaults to false — the plugin is inert until enabled. */
@@ -41,6 +66,8 @@ export interface Operation {
   command?: string;
   /** Target path, when kind is edit-like. */
   path?: string;
+  /** Unified diff, when the permission carries one (edit does, live-confirmed). */
+  diff?: string;
   /** The raw metadata blob, kept for debugging/judge context. */
   raw: unknown;
 }

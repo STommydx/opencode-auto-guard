@@ -5,7 +5,7 @@ import { resolveConfig, profileFor } from "./config.js";
 import { loadRawConfig } from "./config-file.js";
 import { SessionStore, intentFromParts } from "./session-state.js";
 import { extractOperation } from "./extract.js";
-import { classifyByRules, denyReason } from "./classify.js";
+import { classifyByRules, finalizeAsk } from "./classify.js";
 import { runJudge, type JudgeClient } from "./judge.js";
 import { fileLog, debugLogPath } from "./debug-log.js";
 
@@ -139,16 +139,25 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
     log("ask", { agent: state?.agent, profile: profile.mode, type: op.kind, raw: op.raw });
 
     const outcome = classifyByRules(op, profile, worktree);
-    if (outcome === "allow") {
+    if (outcome.action === "allow") {
       log("rules -> allow", op.command ?? op.path ?? op.kind);
       return { decision: "allow" };
     }
-    if (outcome === "deny") {
-      const reason = denyReason(op, profile);
-      log("rules -> deny", op.command ?? op.path ?? op.kind, `(${reason})`);
-      return { decision: "deny", reason };
+    if (outcome.action === "deny") {
+      log("rules -> deny", op.command ?? op.path ?? op.kind, `(${outcome.reason})`);
+      return { decision: "deny", reason: outcome.reason };
     }
-    if (outcome === "ask") return undefined;
+    if (outcome.action === "ask") {
+      // pendingFallback ("deny" for headless workers) converts an otherwise
+      // human-pending prompt into an explained rejection — nobody is there
+      // to answer, and an unanswered permission blocks the turn forever.
+      const fallback = finalizeAsk(profile);
+      log(
+        fallback ? "rules -> ask, headless fallback -> deny" : "rules -> ask (left to human)",
+        op.command ?? op.path ?? op.kind,
+      );
+      return fallback;
+    }
 
     // Gray zone: judge it (cached per session + operation).
     const key = `${sessionID}:${op.kind}:${op.command ?? op.path ?? ""}`;
@@ -163,13 +172,15 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
           state?.intent ?? "",
           state?.agent ?? "",
           judgeSessions,
+          undefined,
+          outcome.category,
         );
       } catch (err) {
         const fallback: Decision = cfg.onError; // "deny" | "ask"
         log("judge error ->", fallback, String(err));
-        return fallback === "deny"
-          ? { decision: "deny", reason: "auto-guard: safety judge failed to run; denying by default." }
-          : undefined;
+        if (fallback === "deny")
+          return { decision: "deny", reason: "auto-guard: safety judge failed to run; denying by default." };
+        return finalizeAsk(profile);
       }
       verdictCache.set(key, verdict);
     }

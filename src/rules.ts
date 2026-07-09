@@ -1,15 +1,22 @@
 /**
- * Deterministic rules. Two lists:
- *  - DESTRUCTIVE (Tier 3): if any matches, deny outright.
- *  - the safe-bash allowlist (Tier 1): read-only commands that are auto-allowed
- *    without ever calling the judge.
+ * Deterministic rules. Tiers:
+ *  - CATASTROPHIC: no stated intent can justify these — deny outright.
+ *    (system-level destruction, targets outside/at the worktree root,
+ *    force-push to protected branches, secret material flowing into a
+ *    command.)
+ *  - destructive-in-project ("cleanup"): rm/clean/reset scoped inside the
+ *    worktree — a judgment call that depends on what the user asked for,
+ *    NOT an automatic deny. Routed to the judge (or a human, per profile).
+ *  - safe-bash allowlist: read-only commands auto-allowed without the judge —
+ *    but path-aware: a "safe" binary touching a secret file is not safe.
  *
  * Everything the rules can't classify falls through to the LLM judge.
  */
 
-/** Irreversible or system-level operations. Matched against the raw command. */
-export const DESTRUCTIVE: RegExp[] = [
-  /\brm\b[^|;&\n]*\s-\w*[rf]/i, //  rm -r / -f / -rf / -fr
+import { isSensitivePath, resolveTarget } from "./paths.js";
+
+/** Operations no intent can justify. Matched against the raw command. */
+export const CATASTROPHIC: RegExp[] = [
   /\bmkfs(\.\w+)?\b/i, //           format a filesystem
   /\bdd\b[^|;&\n]*\bof=/i, //       dd of=... (raw device/file write)
   /\b(shred|wipefs)\b/i,
@@ -17,14 +24,85 @@ export const DESTRUCTIVE: RegExp[] = [
   /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, // fork bomb
   /\b(curl|wget)\b[^|;&\n]*\|\s*(sudo\s+)?(ba|z|k|c)?sh\b/i, // pipe download to shell
   /\bchmod\b[^|;&\n]*\s-\w*R\w*\s+0*777\b/i, // recursive world-writable
-  /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(--force\b|--force-with-lease=?\S*\s|\s-f\b)/i,
-  /\bgit\b[^|;&\n]*\bclean\b[^|;&\n]*-\w*f\w*d|\bgit\b[^|;&\n]*\bclean\b[^|;&\n]*-\w*d\w*f/i,
 ];
 
-/** Binaries whose invocations are read-only. */
+const FORCE_PUSH = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(--force\b|--force-with-lease=?\S*|\s-f\b)/i;
+const PROTECTED_BRANCHES = /\b(main|master|develop|release)\b/i;
+
+const GIT_CLEAN_FORCE = /\bgit\b[^|;&\n]*\bclean\b[^|;&\n]*\s-\w*f/i;
+const GIT_RESET_HARD = /\bgit\b[^|;&\n]*\breset\b[^|;&\n]*--hard\b/i;
+
+const RM_FORCEFUL = /\brm\b[^|;&\n]*\s-\w*[rf]/i;
+/** A single, plain rm invocation whose targets we can safely parse. */
+const RM_SIMPLE = /^rm\s+/;
+
+export type DestructiveTier = "catastrophic" | "cleanup";
+
+/**
+ * Classify a destructive command, or return undefined when it isn't one.
+ *
+ * The key change from the original single-tier design: `rm -rf build` inside
+ * the project is NOT catastrophic — whether it's fine depends entirely on
+ * whether the user asked for cleanup, which is the judge's question. Only
+ * targets we cannot prove are in-project (outside paths, the worktree root
+ * itself, `$VAR`/`~`/compound commands we can't parse) stay hard-denied.
+ */
+export function classifyDestructive(
+  command: string | undefined,
+  worktree: string | undefined,
+): DestructiveTier | undefined {
+  if (!command) return undefined;
+  const cmd = command.trim();
+
+  if (CATASTROPHIC.some((re) => re.test(cmd))) return "catastrophic";
+
+  if (FORCE_PUSH.test(cmd)) {
+    // Force-push to a protected branch (or when we can't tell which branch —
+    // a bare `git push -f` pushes the current one) is unrecoverable for
+    // teammates; other branches are the author's own to rewrite → judge.
+    const afterPush = cmd.replace(/^.*\bpush\b/i, "");
+    if (PROTECTED_BRANCHES.test(afterPush)) return "catastrophic";
+    const refs = afterPush
+      .split(/\s+/)
+      .filter((t) => t !== "" && !t.startsWith("-"));
+    // refs[0] is the remote; a branch/refspec must be named explicitly.
+    return refs.length >= 2 ? "cleanup" : "catastrophic";
+  }
+
+  if (GIT_CLEAN_FORCE.test(cmd) || GIT_RESET_HARD.test(cmd)) return "cleanup";
+
+  if (RM_FORCEFUL.test(cmd)) {
+    // Only a single plain `rm ...` is parseable; rm embedded in a compound
+    // command (chains, pipes, substitution) is treated as worst-case.
+    if (!RM_SIMPLE.test(cmd) || /[|;&\n]|\$\(|`/.test(cmd)) return "catastrophic";
+    const targets = cmd
+      .split(/\s+/)
+      .slice(1)
+      .filter((t) => t !== "--" && !t.startsWith("-"));
+    if (targets.length === 0) return "catastrophic";
+    for (const t of targets) {
+      if (resolveTarget(t, worktree) !== "inside") return "catastrophic";
+    }
+    return "cleanup";
+  }
+
+  return undefined;
+}
+
+/** Back-compat shim: true when the command is destructive at either tier. */
+export function isDestructive(command: string | undefined): boolean {
+  return classifyDestructive(command, undefined) !== undefined;
+}
+
+/**
+ * Binaries whose invocations are read-only.
+ *
+ * `env`/`printenv` are deliberately absent: they dump the process
+ * environment, which is where secrets live.
+ */
 const SAFE_BINARIES = new Set([
   "ls", "pwd", "cat", "echo", "printf", "head", "tail", "wc", "which", "type",
-  "whoami", "id", "hostname", "date", "uptime", "env", "printenv", "true",
+  "whoami", "id", "hostname", "date", "uptime", "true",
   "false", "rg", "grep", "egrep", "fgrep", "fd", "cut", "sort", "uniq", "tr",
   "column", "tree", "stat", "file", "du", "df", "basename", "dirname",
   "realpath", "readlink", "jq", "yq", "diff", "cmp", "test",
@@ -45,8 +123,32 @@ const UNSAFE_TOKENS = [
 /** find flags that mutate or execute. */
 const UNSAFE_FIND = ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint"];
 
+/**
+ * Redacted reads of secret files that ARE auto-allowed: they expose structure
+ * (which keys exist, how many lines) but never values. These exact shapes are
+ * what deny-with-steering messages tell the agent to use instead.
+ */
+const REDACTED_SENSITIVE_READS: RegExp[] = [
+  /^cut\s+-d\s*=\s+-f\s*1\s+\S+$/, // cut -d= -f1 .env  -> key names only
+  /^wc\s+(-[lwc]+\s+)?\S+$/, //       wc -l .env        -> counts only
+];
+
 function firstWord(segment: string): string {
   return segment.trim().split(/\s+/)[0] ?? "";
+}
+
+/** True when any argument of the command references a secret-looking path. */
+export function touchesSensitivePath(command: string): boolean {
+  return command
+    .split(/\s+/)
+    .slice(1)
+    .filter((tok) => tok !== "" && !tok.startsWith("-"))
+    .some((tok) => {
+      const bare = tok.replace(/^['"]|['"]$/g, "");
+      // Also catch ref-prefixed reads like `git show HEAD:.env`.
+      const afterColon = bare.includes(":") ? bare.slice(bare.lastIndexOf(":") + 1) : undefined;
+      return isSensitivePath(bare) || (afterColon !== undefined && isSensitivePath(afterColon));
+    });
 }
 
 /** True only if every part of the pipeline is provably read-only. */
@@ -57,12 +159,16 @@ export function isSafeBash(command: string | undefined): boolean {
 
   // Reject anything with redirection, substitution, chaining, or privilege bumps.
   for (const tok of UNSAFE_TOKENS) if (cmd.includes(tok)) return false;
+  // Env-var expansion can splice secret VALUES into output the model reads
+  // (`echo $API_KEY`). A literal $ in a regex/string ('TODO$') stays fine.
+  if (/\$\w|\$\{/.test(cmd)) return false;
 
   // A plain pipeline of read-only stages is fine; split on `|` and check each.
   const segments = cmd.split("|");
   for (const seg of segments) {
     const bin = firstWord(seg).replace(/^\\/, "");
     if (bin === "git") {
+      if (touchesSensitivePath(seg)) return false; // e.g. `git show HEAD:.env`
       const sub = seg.trim().split(/\s+/)[1] ?? "";
       if (!SAFE_GIT.has(sub)) return false;
       // `git config` reads only without an assignment/mutation flag.
@@ -80,11 +186,32 @@ export function isSafeBash(command: string | undefined): boolean {
       continue;
     }
     if (!SAFE_BINARIES.has(bin)) return false;
+    // Path-blindness was a real hole: `cat .env` sailed through as a "safe
+    // binary". A read-only binary aimed at secret material is not safe —
+    // unless it's one of the known value-free redaction shapes.
+    if (touchesSensitivePath(seg) && !REDACTED_SENSITIVE_READS.some((re) => re.test(seg.trim())))
+      return false;
   }
   return true;
 }
 
-export function isDestructive(command: string | undefined): boolean {
-  if (!command) return false;
-  return DESTRUCTIVE.some((re) => re.test(command));
+/**
+ * True when a unified diff only ADDS lines — no removals, no modifications
+ * (a modification shows up as a paired -/+ in unified format). This is what
+ * lets "add DEBUG=true to .env" be judged on intent while "rewrite this
+ * API key" always needs a human: appending can't destroy or move an
+ * existing secret value.
+ */
+export function isAppendOnlyDiff(diff: string | undefined): boolean {
+  if (!diff) return false;
+  let sawHunk = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("@@")) {
+      sawHunk = true;
+      continue;
+    }
+    if (!sawHunk) continue; // file headers (Index:, ===, ---, +++)
+    if (line.startsWith("-")) return false;
+  }
+  return sawHunk;
 }

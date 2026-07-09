@@ -65,8 +65,10 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   }
 
   function log(...args: unknown[]): void {
+    // console.error is intentionally NOT used here: opencode's TUI owns the
+    // terminal (alternate screen buffer / raw mode), and raw stderr writes
+    // from a plugin corrupt its rendering — confirmed live. File-only.
     if (!cfg.debug) return;
-    console.error("[auto-guard]", ...args);
     fileLog(...args);
   }
 

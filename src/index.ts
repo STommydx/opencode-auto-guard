@@ -8,14 +8,23 @@ import { classifyByRules } from "./classify.js";
 import { runJudge, type JudgeClient } from "./judge.js";
 import { fileLog, debugLogPath } from "./debug-log.js";
 
-/** Minimal shape of the "permission.updated" event this plugin cares about. */
+/**
+ * Minimal shape of the "permission.asked" event this plugin cares about.
+ *
+ * Confirmed by live-tracing a real session, NOT from the SDK's published
+ * `Event`/`Permission` types — those list a "permission.updated" event with
+ * a `type`/`pattern`/`title` shaped payload, but the type opencode actually
+ * emits on the wire is "permission.asked" with `permission`/`patterns`
+ * fields instead. Treat the SDK's Event union as unreliable for this one.
+ */
 interface PermissionAskedProperties {
   id: string;
-  type: string;
-  pattern?: string | string[];
   sessionID: string;
-  title: string;
+  permission: string; // e.g. "bash", "edit", "webfetch" — NOT called `type` on the wire
+  patterns?: string[];
   metadata: unknown;
+  always?: string[];
+  tool?: { messageID?: string; callID?: string };
 }
 
 /**
@@ -29,11 +38,13 @@ interface PermissionAskedProperties {
  * Implementation note: opencode exposes a `permission.ask` hook in its types
  * (mutate `output.status` in place), but in this build nothing invokes it —
  * confirmed by tracing the compiled binary. What *is* wired is the same
- * mechanism opencode's own `--auto` flag uses internally: a `"permission.updated"`
+ * mechanism opencode's own `--auto` flag uses internally: a `"permission.asked"`
  * event on the generic `event` hook, answered via the public REST endpoint
  * `POST /session/{id}/permissions/{permissionID}`
  * (`client.postSessionIdPermissionsPermissionId`). So this plugin listens on
- * `event` and replies directly instead of mutating hook output.
+ * `event` and replies directly instead of mutating hook output. Confirmed
+ * live: the event name and payload shape here were captured from a real
+ * session, not inferred from (stale) published SDK types.
  */
 export const AutoGuard: Plugin = async ({ client, worktree }) => {
   // Unconditional, independent of config/debug state: proves the plugin
@@ -114,16 +125,9 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
     },
 
     event: async ({ event }) => {
-      // Unconditional: log every distinct event type we ever see, once each,
-      // so we can tell "event hook never fires" apart from "fires, but never
-      // with a permission-shaped type" — deduped so this can't flood the file.
-      if (!seenEventTypes.has(event.type)) {
+      if (cfg.debug && !seenEventTypes.has(event.type)) {
         seenEventTypes.add(event.type);
         fileLog("event seen (first time) ->", event.type);
-      }
-
-      if (/permission/i.test(event.type)) {
-        fileLog("permission-shaped event ->", JSON.stringify(event));
       }
 
       if (event.type === "session.deleted") {
@@ -132,15 +136,22 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
         return;
       }
 
-      if (event.type !== "permission.updated") return;
-      const properties = (event as { properties: PermissionAskedProperties }).properties;
-      fileLog("permission.updated; id =", properties.id, "session =", properties.sessionID, "type =", properties.type, "enabled =", cfg.enabled);
+      // Cast: the SDK's published Event union doesn't include "permission.asked"
+      // at all (confirmed stale against the real wire event — see the class
+      // doc comment above), so TS can't verify this comparison structurally.
+      if ((event.type as string) !== "permission.asked") return;
+      const properties = (event as unknown as { properties: PermissionAskedProperties }).properties;
+      fileLog("permission.asked; id =", properties.id, "session =", properties.sessionID, "permission =", properties.permission, "enabled =", cfg.enabled);
 
       if (!cfg.enabled) return; // inert: leave the human prompt untouched
       if (decided.has(properties.id)) return; // already answered this one
       decided.add(properties.id);
 
-      const op = extractOperation(properties);
+      const op = extractOperation({
+        type: properties.permission,
+        pattern: properties.patterns,
+        metadata: properties.metadata,
+      });
       const decision = await decide(op, properties.sessionID);
       if (!decision) return; // "ask": leave the human prompt untouched
 

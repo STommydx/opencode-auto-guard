@@ -48,9 +48,18 @@ anything else) takes effect on your next turn — no restart needed.
 
 ## How a request is decided
 
-opencode only invokes the plugin for requests it was **already going to prompt
+opencode exposes a `permission.ask` hook in its plugin types (mutate
+`output.status` in place), but nothing in the current build actually invokes
+it — confirmed by tracing the compiled binary. What *is* wired is the same
+mechanism opencode's own `--auto` flag uses internally: a `"permission.updated"`
+event on the generic `event` hook, answered by calling the public REST
+endpoint `POST /session/{id}/permissions/{permissionID}`
+(`client.postSessionIdPermissionsPermissionId`) directly. So that's what this
+plugin does — it's an implementation detail, not something you configure.
+
+The plugin only ever sees requests opencode was **already going to prompt
 on**. Plain reads / `list` / `glob` / `grep` are not part of the permission
-system, so they never reach the plugin and are never gated — the "low-risk
+system, so they never reach it and are never gated — the "low-risk
 skips the filter" behavior is automatic. Native `permission` config (global or
 per-agent) still applies first: an `allow`/`deny` there short-circuits before
 the plugin runs.

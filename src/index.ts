@@ -58,6 +58,12 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
   // under opencode's TUI (may be swallowed), so this always also hits a
   // plain file — see debug-log.ts.
   fileLog("factory invoked; worktree =", worktree, "; this file =", debugLogPath());
+  // Unconditional: the literal serverUrl value the plugin was handed. If the
+  // v2 client's reply calls fail with a connection error, check this first —
+  // e.g. opencode defaults --port to 0 (OS-assigned), and if PluginInput's
+  // serverUrl reflects a pre-bind config value rather than the actually
+  // resolved/listening address, that would explain a total connect failure.
+  fileLog("serverUrl =", serverUrl.toString(), "directory =", directory);
 
   const v2 = createOpencodeClient({ baseUrl: serverUrl.toString(), directory });
   const store = new SessionStore();

@@ -14,24 +14,37 @@ default**; nothing changes until you turn it on.
 ```jsonc
 // opencode.json
 {
-  "plugin": ["opencode-auto-guard"],
-  "autoGuard": {
-    "enabled": true,
-    "judgeModel": "inherit",
-    "onError": "deny",
-    "debug": false,
-    "profiles": {
-      "plan": { "mode": "readonly" },
-      "explore": { "mode": "readonly" },
-      "build": { "mode": "auto" },
-      "general": { "mode": "strict" }
-    }
+  "plugin": ["opencode-auto-guard"]
+}
+```
+
+opencode auto-installs the package with Bun at startup.
+
+**Settings do not go in `opencode.json`.** That file is validated against a
+strict schema with `additionalProperties: false`, so an unrecognized
+top-level key (e.g. `autoGuard`) makes opencode refuse to start at all —
+there is no supported way to hand a locally-loaded plugin structured options
+through it. Instead auto-guard reads its own JSON file:
+
+```jsonc
+// ~/.config/opencode/auto-guard.json  (global)
+// or <project>/.opencode/auto-guard.json  (project — overrides global, key by key)
+{
+  "enabled": true,
+  "judgeModel": "inherit",
+  "onError": "deny",
+  "debug": false,
+  "profiles": {
+    "plan": { "mode": "readonly" },
+    "explore": { "mode": "readonly" },
+    "build": { "mode": "auto" },
+    "general": { "mode": "strict" }
   }
 }
 ```
 
-opencode auto-installs the package with Bun at startup. The plugin reads its
-settings from the top-level `autoGuard` config key.
+This file is read fresh on every `chat.message`, so toggling `enabled` (or
+anything else) takes effect on your next turn — no restart needed.
 
 ## How a request is decided
 
@@ -47,10 +60,10 @@ For everything that does reach the hook, this is the decision tree:
 ```
 permission.ask(request)
 │
-├─ plugin disabled? (autoGuard.enabled=false or AUTO_GUARD=off)
+├─ plugin disabled? (enabled=false in auto-guard.json, or AUTO_GUARD=off)
 │     └─ YES → leave as ASK  (behaves as if the plugin weren't installed)
 │
-├─ resolve profile for the acting agent  (autoGuard.profiles[agent] ?? "*")
+├─ resolve profile for the acting agent  (profiles[agent] ?? "*")
 │
 ├─ profile.mode == "passthrough"?
 │     └─ YES → leave as ASK  (per-agent off switch)
@@ -132,25 +145,39 @@ requests never even reach the plugin:
 | `debug` | boolean | `false` | Log decisions and raw permission metadata to stderr. |
 | `profiles` | `Record<agent, {mode}>` | see above | Per-agent mode. |
 
+Missing or unreadable config files (including invalid JSON) are treated as
+absent — the plugin falls back to defaults rather than failing to load.
+
 ### Kill switch
 
-`AUTO_GUARD=off opencode` force-disables regardless of config; `AUTO_GUARD=on`
-force-enables. Useful for a one-off session without editing JSON.
+`AUTO_GUARD=off opencode` force-disables regardless of `auto-guard.json`;
+`AUTO_GUARD=on` force-enables. Useful for a one-off session without editing
+JSON.
 
 ## Local development
 
 ```bash
 bun install
-bun test          # pure-function unit tests, no opencode runtime needed
+bun test          # pure-function + config-file unit tests, no opencode runtime needed
 bun run build     # emit dist/
 
 # link into your global opencode plugin dir to try it live:
 ln -s "$PWD/dist/index.js" ~/.config/opencode/plugin/opencode-auto-guard.js
+
+# then write your settings — NOT into opencode.json, see Install above:
+mkdir -p ~/.config/opencode
+cat > ~/.config/opencode/auto-guard.json <<'JSON'
+{ "enabled": true, "debug": true }
+JSON
+
+# sanity check the plugin actually loads and reads the file:
+opencode debug config 2>&1 | grep '\[auto-guard\]'
 ```
 
 `judgeModel: "inherit"` is the zero-config default, but the judge only runs for
-the gray zone — set `debug: true` to watch which tier each request lands in and
-tune the rules or profiles to taste.
+the gray zone — set `debug: true` and watch `~/.local/share/opencode/log/opencode.log`
+to see which tier each request lands in, then tune the rules or profiles to
+taste.
 
 ## Caveats
 

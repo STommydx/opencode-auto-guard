@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode-ai/plugin";
 import type { AutoGuardConfig, Decision, ModelRef, Verdict } from "./types.js";
 import { resolveConfig, profileFor } from "./config.js";
+import { loadRawConfig } from "./config-file.js";
 import { SessionStore, intentFromParts } from "./session-state.js";
 import { extractOperation } from "./extract.js";
 import { classifyByRules } from "./classify.js";
@@ -11,7 +12,8 @@ import { runJudge, type JudgeClient } from "./judge.js";
  *
  * Turns `permission.ask` prompts into automatic allow/deny decisions using a
  * per-agent profile, deterministic rules, and an intent-aware LLM judge for
- * the gray zone. Inert until `autoGuard.enabled` is true (or `AUTO_GUARD=on`).
+ * the gray zone. Inert until `enabled` is true in the plugin's own config
+ * file (see config-file.ts) or `AUTO_GUARD=on` is set.
  */
 export const AutoGuard: Plugin = async ({ client, worktree }) => {
   const store = new SessionStore();
@@ -19,13 +21,8 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   let cfg: AutoGuardConfig = resolveConfig(undefined, process.env);
 
   async function refreshConfig(): Promise<void> {
-    try {
-      const res = await client.config.get();
-      const raw = (res as { data?: Record<string, unknown> }).data?.["autoGuard"];
-      cfg = resolveConfig(raw, process.env);
-    } catch {
-      cfg = resolveConfig(undefined, process.env);
-    }
+    const raw = await loadRawConfig(worktree);
+    cfg = resolveConfig(raw, process.env);
   }
 
   function log(...args: unknown[]): void {

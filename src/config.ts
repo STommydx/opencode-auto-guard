@@ -18,10 +18,11 @@ export const DEFAULT_CONFIG: AutoGuardConfig = {
 };
 
 /**
- * Resolve the effective config from an opencode config object.
+ * Resolve the effective config from a plain settings object (already merged
+ * from whatever file(s) it came from).
  *
- * Precedence: code defaults < the `autoGuard` config key < the AUTO_GUARD env
- * override. `AUTO_GUARD=off` force-disables, `AUTO_GUARD=on` force-enables.
+ * Precedence: code defaults < `raw` < the AUTO_GUARD env override.
+ * `AUTO_GUARD=off` force-disables, `AUTO_GUARD=on` force-enables.
  */
 export function resolveConfig(
   raw: unknown,

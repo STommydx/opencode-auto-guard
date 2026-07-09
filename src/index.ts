@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode-ai/plugin";
+import { createOpencodeClient } from "@opencode-ai/sdk/v2";
 import type { AutoGuardConfig, Decision, ModelRef, Operation, Verdict } from "./types.js";
 import { resolveConfig, profileFor } from "./config.js";
 import { loadRawConfig } from "./config-file.js";
@@ -39,20 +40,26 @@ interface PermissionAskedProperties {
  * (mutate `output.status` in place), but in this build nothing invokes it —
  * confirmed by tracing the compiled binary. What *is* wired is the same
  * mechanism opencode's own `--auto` flag uses internally: a `"permission.asked"`
- * event on the generic `event` hook, answered via the public REST endpoint
- * `POST /session/{id}/permissions/{permissionID}`
- * (`client.postSessionIdPermissionsPermissionId`). So this plugin listens on
- * `event` and replies directly instead of mutating hook output. Confirmed
- * live: the event name and payload shape here were captured from a real
- * session, not inferred from (stale) published SDK types.
+ * event on the generic `event` hook, answered via `POST /permission/{requestID}/reply`
+ * (the `client` passed into the plugin only exposes the *deprecated*
+ * `POST /session/{id}/permissions/{permissionID}` route — its payload schema
+ * has no `message` field, so any feedback text sent through it is silently
+ * dropped by validation, and a bare reject hard-stops the agent's turn by
+ * design. The current route, `permission.reply({requestID, reply, message})`,
+ * is only exposed on the `/v2` SDK client, so this plugin constructs one of
+ * those itself from `serverUrl`. A non-empty `message` on reject is what
+ * makes opencode continue the turn with an explanation instead of aborting
+ * it — confirmed by reading opencode's own source, not just observed
+ * behavior.
  */
-export const AutoGuard: Plugin = async ({ client, worktree }) => {
+export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory }) => {
   // Unconditional, independent of config/debug state: proves the plugin
   // factory actually ran in this process. console.error is not reliable
   // under opencode's TUI (may be swallowed), so this always also hits a
   // plain file — see debug-log.ts.
   fileLog("factory invoked; worktree =", worktree, "; this file =", debugLogPath());
 
+  const v2 = createOpencodeClient({ baseUrl: serverUrl.toString(), directory });
   const store = new SessionStore();
   const verdictCache = new Map<string, Verdict>();
   const decided = new Set<string>(); // permission IDs already answered — avoid double replies
@@ -77,12 +84,10 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   log("loaded; enabled =", cfg.enabled);
 
   /**
-   * Same rules-then-judge pipeline as before; returns undefined for "ask"
-   * (leave it pending). `reason` is only populated for "deny" — opencode's
-   * permission-reply schema accepts an optional feedback message on reject
-   * (undocumented in the public SDK types but confirmed in the internal
-   * PermissionReplyInput schema), which lets the agent see *why* and adjust
-   * instead of the turn just stopping with no explanation.
+   * Rules-then-judge pipeline; returns undefined for "ask" (leave it
+   * pending). `reason` is only populated for "deny" — sent back as the
+   * reject's `message` so the agent gets an explanation instead of a bare
+   * hard stop. See the class doc comment for why that matters.
    */
   async function decide(
     op: Operation,
@@ -175,19 +180,18 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
       if (!decided_) return; // "ask": leave the human prompt untouched
       const { decision, reason } = decided_;
 
-      // `message` is undocumented in the public SDK's body type but present
-      // in the internal PermissionReplyInput schema ({reply, message?}) —
-      // see decide()'s doc comment. Typed loosely here, then cast at the
-      // call site since the generated SDK type doesn't declare it.
-      const body: { response: "once" | "always" | "reject"; message?: string } = {
-        response: decision === "allow" ? "once" : "reject",
-      };
-      if (decision === "deny" && reason) body.message = reason;
+      // A non-empty `message` on reject is REQUIRED for the turn to continue
+      // (see the class doc comment) — never send an empty one.
+      const message =
+        decision === "deny"
+          ? (reason ?? "auto-guard: this action was automatically denied by policy.")
+          : undefined;
 
       try {
-        await client.postSessionIdPermissionsPermissionId({
-          path: { id: properties.sessionID, permissionID: properties.id },
-          body: body as { response: "once" | "always" | "reject" },
+        await v2.permission.reply({
+          requestID: properties.id,
+          reply: decision === "allow" ? "once" : "reject",
+          message,
         });
         log("replied", decision, reason ? `(${reason})` : "", "to permission", properties.id);
       } catch (err) {

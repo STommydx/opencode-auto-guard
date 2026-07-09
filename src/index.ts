@@ -47,7 +47,10 @@ interface PermissionAskedProperties {
  * dropped by validation, and a bare reject hard-stops the agent's turn by
  * design. The current route, `permission.reply({requestID, reply, message})`,
  * is only exposed on the `/v2` SDK client, so this plugin constructs one of
- * those itself from `serverUrl`. A non-empty `message` on reject is what
+ * those itself — reusing the host client's transport, NOT dialing
+ * `serverUrl`, which in TUI mode is a placeholder no server listens on (see
+ * the comment at the construction site below). A non-empty `message` on
+ * reject is what
  * makes opencode continue the turn with an explanation instead of aborting
  * it — confirmed by reading opencode's own source, not just observed
  * behavior.
@@ -58,14 +61,41 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
   // under opencode's TUI (may be swallowed), so this always also hits a
   // plain file — see debug-log.ts.
   fileLog("factory invoked; worktree =", worktree, "; this file =", debugLogPath());
-  // Unconditional: the literal serverUrl value the plugin was handed. If the
-  // v2 client's reply calls fail with a connection error, check this first —
-  // e.g. opencode defaults --port to 0 (OS-assigned), and if PluginInput's
-  // serverUrl reflects a pre-bind config value rather than the actually
-  // resolved/listening address, that would explain a total connect failure.
+  // Unconditional: the literal serverUrl value the plugin was handed. In TUI
+  // mode this is a placeholder (http://localhost:4096) that nothing listens
+  // on — see the transport comment below. Logged anyway so a future
+  // regression is diagnosable from the log alone.
   fileLog("serverUrl =", serverUrl.toString(), "directory =", directory);
 
-  const v2 = createOpencodeClient({ baseUrl: serverUrl.toString(), directory });
+  // ROOT CAUSE of the long-standing "Unable to connect" reply failures:
+  // in TUI mode opencode runs NO TCP server at all (Server.url is undefined;
+  // the live process holds zero listening sockets — verified via /proc). The
+  // `serverUrl` handed to plugins is then a hardcoded placeholder,
+  // `http://localhost:4096`, that nothing listens on. The `client` opencode
+  // passes in still works because it is constructed with an *in-process*
+  // fetch (`Server.Default().app.fetch`) that dispatches straight into the
+  // server's route handlers without any network — see opencode source,
+  // packages/opencode/src/plugin/index.ts (v1.17.x). So a self-built v2
+  // client MUST reuse that same transport instead of dialing serverUrl.
+  // The generated hey-api client exposes it via `_client.getConfig().fetch`
+  // (protected in TS, plain property at runtime); when a real server IS
+  // listening, that fetch is just a thin wrapper over global fetch, so
+  // reusing it is correct in both modes. Headers are carried over too so an
+  // OPENCODE_SERVER_PASSWORD auth header survives.
+  const transport =
+    (
+      client as unknown as {
+        _client?: { getConfig?: () => { fetch?: typeof fetch; headers?: unknown } };
+      }
+    )._client?.getConfig?.() ?? {};
+  fileLog("transport extracted from host client; fetch =", Boolean(transport.fetch), "headers =", Boolean(transport.headers));
+
+  const v2 = createOpencodeClient({
+    baseUrl: serverUrl.toString(),
+    directory,
+    fetch: transport.fetch,
+    headers: transport.headers as Record<string, string> | undefined,
+  });
   const store = new SessionStore();
   const verdictCache = new Map<string, Verdict>();
   const decided = new Set<string>(); // permission IDs already answered — avoid double replies

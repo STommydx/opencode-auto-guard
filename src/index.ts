@@ -188,11 +188,23 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
           : undefined;
 
       try {
-        await v2.permission.reply({
-          requestID: properties.id,
-          reply: decision === "allow" ? "once" : "reject",
-          message,
-        });
+        // throwOnError defaults to false on every generated SDK method — a
+        // non-2xx response (e.g. 404 if this lands on the wrong directory-
+        // scoped instance, 401 if OPENCODE_SERVER_PASSWORD is set) otherwise
+        // resolves "successfully" with an .error field we'd never inspect,
+        // looking byte-for-byte identical to success in the debug log.
+        // `directory` is also re-sent per-call (not just at client
+        // construction) — matches what opencode's own TUI does for this
+        // exact call (sync.tsx), not just what the client defaults to.
+        await v2.permission.reply(
+          {
+            requestID: properties.id,
+            reply: decision === "allow" ? "once" : "reject",
+            message,
+            directory,
+          },
+          { throwOnError: true },
+        );
         log("replied", decision, reason ? `(${reason})` : "", "to permission", properties.id);
       } catch (err) {
         log("reply error ->", String(err));

@@ -4,7 +4,7 @@ import { resolveConfig, profileFor } from "./config.js";
 import { loadRawConfig } from "./config-file.js";
 import { SessionStore, intentFromParts } from "./session-state.js";
 import { extractOperation } from "./extract.js";
-import { classifyByRules } from "./classify.js";
+import { classifyByRules, denyReason } from "./classify.js";
 import { runJudge, type JudgeClient } from "./judge.js";
 import { fileLog, debugLogPath } from "./debug-log.js";
 
@@ -76,16 +76,31 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   fileLog("config resolved; enabled =", cfg.enabled, "debug =", cfg.debug);
   log("loaded; enabled =", cfg.enabled);
 
-  /** Same rules-then-judge pipeline as before; returns undefined for "ask" (leave it pending). */
-  async function decide(op: Operation, sessionID: string): Promise<Decision | undefined> {
+  /**
+   * Same rules-then-judge pipeline as before; returns undefined for "ask"
+   * (leave it pending). `reason` is only populated for "deny" — opencode's
+   * permission-reply schema accepts an optional feedback message on reject
+   * (undocumented in the public SDK types but confirmed in the internal
+   * PermissionReplyInput schema), which lets the agent see *why* and adjust
+   * instead of the turn just stopping with no explanation.
+   */
+  async function decide(
+    op: Operation,
+    sessionID: string,
+  ): Promise<{ decision: Decision; reason?: string } | undefined> {
     const state = store.get(sessionID);
     const profile = profileFor(cfg, state?.agent);
     log("ask", { agent: state?.agent, profile: profile.mode, type: op.kind, raw: op.raw });
 
     const outcome = classifyByRules(op, profile, worktree);
-    if (outcome === "allow" || outcome === "deny") {
-      log("rules ->", outcome, op.command ?? op.path ?? op.kind);
-      return outcome;
+    if (outcome === "allow") {
+      log("rules -> allow", op.command ?? op.path ?? op.kind);
+      return { decision: "allow" };
+    }
+    if (outcome === "deny") {
+      const reason = denyReason(op, profile);
+      log("rules -> deny", op.command ?? op.path ?? op.kind, `(${reason})`);
+      return { decision: "deny", reason };
     }
     if (outcome === "ask") return undefined;
 
@@ -105,12 +120,14 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
       } catch (err) {
         const fallback: Decision = cfg.onError; // "deny" | "ask"
         log("judge error ->", fallback, String(err));
-        return fallback === "deny" ? "deny" : undefined;
+        return fallback === "deny"
+          ? { decision: "deny", reason: "auto-guard: safety judge failed to run; denying by default." }
+          : undefined;
       }
       verdictCache.set(key, verdict);
     }
     log("judge ->", verdict.verdict, `(${verdict.reason})`, op.command ?? op.path ?? op.kind);
-    return verdict.verdict;
+    return { decision: verdict.verdict, reason: verdict.verdict === "deny" ? `auto-guard: ${verdict.reason}` : undefined };
   }
 
   return {
@@ -154,15 +171,25 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
         pattern: properties.patterns,
         metadata: properties.metadata,
       });
-      const decision = await decide(op, properties.sessionID);
-      if (!decision) return; // "ask": leave the human prompt untouched
+      const decided_ = await decide(op, properties.sessionID);
+      if (!decided_) return; // "ask": leave the human prompt untouched
+      const { decision, reason } = decided_;
+
+      // `message` is undocumented in the public SDK's body type but present
+      // in the internal PermissionReplyInput schema ({reply, message?}) —
+      // see decide()'s doc comment. Typed loosely here, then cast at the
+      // call site since the generated SDK type doesn't declare it.
+      const body: { response: "once" | "always" | "reject"; message?: string } = {
+        response: decision === "allow" ? "once" : "reject",
+      };
+      if (decision === "deny" && reason) body.message = reason;
 
       try {
         await client.postSessionIdPermissionsPermissionId({
           path: { id: properties.sessionID, permissionID: properties.id },
-          body: { response: decision === "allow" ? "once" : "reject" },
+          body: body as { response: "once" | "always" | "reject" },
         });
-        log("replied", decision, "to permission", properties.id);
+        log("replied", decision, reason ? `(${reason})` : "", "to permission", properties.id);
       } catch (err) {
         log("reply error ->", String(err));
       }

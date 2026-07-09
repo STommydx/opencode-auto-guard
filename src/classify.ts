@@ -38,3 +38,18 @@ export function classifyByRules(
   // Everything else is the gray zone.
   return "judge";
 }
+
+/**
+ * Human-readable explanation for a rule-based "deny", surfaced back to the
+ * agent as reply feedback so it can react instead of just stopping cold.
+ * Only meaningful to call when {@link classifyByRules} returned "deny".
+ */
+export function denyReason(op: Operation, profile: ProfileSpec): string {
+  if (isBashLike(op.kind) && isDestructive(op.command)) {
+    return "auto-guard: command matches a known-destructive pattern (e.g. rm -rf, force-push, fork bomb) and is always blocked regardless of stated intent — ask for a narrower, explicit command instead.";
+  }
+  if (profile.mode === "readonly") {
+    return "auto-guard: this agent's profile is read-only; mutating actions are never auto-approved for it.";
+  }
+  return "auto-guard: blocked by rule.";
+}

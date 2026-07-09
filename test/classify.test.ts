@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { classifyByRules } from "../src/classify.js";
+import { classifyByRules, denyReason } from "../src/classify.js";
 import type { Operation, ProfileSpec } from "../src/types.js";
 
 const WT = "/home/me/project";
@@ -40,4 +40,10 @@ test("edits outside the worktree or to sensitive files are judged", () => {
 
 test("unknown gray-zone bash is judged", () => {
   expect(classifyByRules(bash("npm run build"), p("auto"), WT)).toBe("judge");
+});
+
+test("denyReason distinguishes destructive from readonly-profile denials", () => {
+  expect(denyReason(bash("rm -rf /"), p("auto"))).toMatch(/destructive/);
+  expect(denyReason(edit(`${WT}/a.ts`), p("readonly"))).toMatch(/read-only/);
+  expect(denyReason(bash("npm install"), p("readonly"))).toMatch(/read-only/);
 });

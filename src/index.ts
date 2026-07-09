@@ -6,6 +6,7 @@ import { SessionStore, intentFromParts } from "./session-state.js";
 import { extractOperation } from "./extract.js";
 import { classifyByRules } from "./classify.js";
 import { runJudge, type JudgeClient } from "./judge.js";
+import { fileLog, debugLogPath } from "./debug-log.js";
 
 /**
  * opencode auto-guard plugin.
@@ -16,6 +17,12 @@ import { runJudge, type JudgeClient } from "./judge.js";
  * file (see config-file.ts) or `AUTO_GUARD=on` is set.
  */
 export const AutoGuard: Plugin = async ({ client, worktree }) => {
+  // Unconditional, independent of config/debug state: proves the plugin
+  // factory actually ran in this process. console.error is not reliable
+  // under opencode's TUI (may be swallowed), so this always also hits a
+  // plain file — see debug-log.ts.
+  fileLog("factory invoked; worktree =", worktree, "; this file =", debugLogPath());
+
   const store = new SessionStore();
   const verdictCache = new Map<string, Verdict>();
   let cfg: AutoGuardConfig = resolveConfig(undefined, process.env);
@@ -26,10 +33,13 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
   }
 
   function log(...args: unknown[]): void {
-    if (cfg.debug) console.error("[auto-guard]", ...args);
+    if (!cfg.debug) return;
+    console.error("[auto-guard]", ...args);
+    fileLog(...args);
   }
 
   await refreshConfig();
+  fileLog("config resolved; enabled =", cfg.enabled, "debug =", cfg.debug);
   log("loaded; enabled =", cfg.enabled);
 
   return {
@@ -42,9 +52,11 @@ export const AutoGuard: Plugin = async ({ client, worktree }) => {
         intent: intentFromParts(output.parts ?? []),
         model,
       });
+      fileLog("chat.message; session =", input.sessionID, "agent =", input.agent ?? output.message?.agent, "enabled =", cfg.enabled);
     },
 
     "permission.ask": async (input, output) => {
+      fileLog("permission.ask; session =", input.sessionID, "type =", input.type, "enabled =", cfg.enabled);
       if (!cfg.enabled) return; // inert: leave the human prompt untouched
 
       const state = store.get(input.sessionID);

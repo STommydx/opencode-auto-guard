@@ -10,10 +10,17 @@ test("path helpers respect XDG_CONFIG_HOME", () => {
 });
 
 test("loadRawConfig returns undefined when no files exist", async () => {
+  // loadRawConfig always also checks the *real* global config path, so this
+  // must redirect XDG_CONFIG_HOME too — otherwise it picks up whatever the
+  // machine actually has at ~/.config/opencode/auto-guard.json.
   const dir = await mkdtemp(join(tmpdir(), "ag-test-"));
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = join(dir, "xdg");
   try {
-    expect(await loadRawConfig(dir)).toBeUndefined();
+    expect(await loadRawConfig(join(dir, "repo"))).toBeUndefined();
   } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
     await rm(dir, { recursive: true, force: true });
   }
 });

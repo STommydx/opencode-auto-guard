@@ -99,6 +99,11 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
   const store = new SessionStore();
   const verdictCache = new Map<string, Verdict>();
   const decided = new Set<string>(); // permission IDs already answered — avoid double replies
+  // Sessions created by runJudge. Their permission asks are auto-denied
+  // instead of judged: judging them spawns another judge session, which
+  // happened live (judge read .env -> recursive judge #2 allowed it) before
+  // tools were properly disabled. Kept as a second line of defense.
+  const judgeSessions = new Set<string>();
   const seenEventTypes = new Set<string>(); // for the "what event types actually flow through" trace
   let cfg: AutoGuardConfig = resolveConfig(undefined, process.env);
 
@@ -157,6 +162,7 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
           op,
           state?.intent ?? "",
           state?.agent ?? "",
+          judgeSessions,
         );
       } catch (err) {
         const fallback: Decision = cfg.onError; // "deny" | "ask"
@@ -173,6 +179,9 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
 
   return {
     "chat.message": async (input, output) => {
+      // Judge sessions are the plugin's own throwaway prompts — don't let
+      // their synthetic "user request" overwrite anything or count as intent.
+      if (judgeSessions.has(input.sessionID)) return;
       // Refresh config each turn so toggling `enabled` takes effect promptly.
       await refreshConfig();
       const model: ModelRef | undefined = input.model ?? output.message?.model;
@@ -206,6 +215,28 @@ export const AutoGuard: Plugin = async ({ client, worktree, serverUrl, directory
       if (!cfg.enabled) return; // inert: leave the human prompt untouched
       if (decided.has(properties.id)) return; // already answered this one
       decided.add(properties.id);
+
+      // A permission ask coming FROM a judge session means the judge tried
+      // to act despite tools being disabled — deny it outright rather than
+      // judging it (which would recurse) or leaving it to the human (which
+      // would strand a prompt the user never initiated).
+      if (judgeSessions.has(properties.sessionID)) {
+        log("deny (judge session tried to act)", properties.id);
+        try {
+          await v2.permission.reply(
+            {
+              requestID: properties.id,
+              reply: "reject",
+              message: "auto-guard: judge sessions may not use tools.",
+              directory,
+            },
+            { throwOnError: true },
+          );
+        } catch (err) {
+          log("reply error ->", String(err));
+        }
+        return;
+      }
 
       const op = extractOperation({
         type: properties.permission,

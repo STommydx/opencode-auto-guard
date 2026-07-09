@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { extractOperation } from "../src/extract.js";
 import { isInProjectEdit, isSensitivePath } from "../src/paths.js";
 import { resolveConfig, profileFor } from "../src/config.js";
-import { parseVerdict, buildJudgePrompt } from "../src/judge.js";
+import { parseVerdict, buildJudgePrompt, runJudge, type JudgeClient } from "../src/judge.js";
 import { intentFromParts } from "../src/session-state.js";
 
 test("extractOperation finds command in metadata, path fallbacks", () => {
@@ -10,6 +10,66 @@ test("extractOperation finds command in metadata, path fallbacks", () => {
   expect(extractOperation({ type: "bash", pattern: "git status" }).command).toBe("git status");
   expect(extractOperation({ type: "edit", metadata: { filePath: "/a/b.ts" } }).path).toBe("/a/b.ts");
   expect(extractOperation({ type: "edit", pattern: ["/a/b.ts"] }).path).toBe("/a/b.ts");
+  // Live-confirmed shape: read permissions arrive with empty metadata and the
+  // target only in patterns.
+  expect(extractOperation({ type: "read", metadata: {}, pattern: [".env"] }).path).toBe(".env");
+  // ...but a bash pattern is a command, never a path.
+  expect(extractOperation({ type: "bash", pattern: "git status" }).path).toBeUndefined();
+});
+
+test("runJudge disables all tools and registers its session", async () => {
+  let promptBody: { tools?: Record<string, boolean> } | undefined;
+  const client: JudgeClient = {
+    session: {
+      create: async () => ({ data: { id: "ses_judge_1" } }),
+      prompt: async (opts) => {
+        promptBody = opts.body;
+        return { data: { parts: [{ type: "text", text: '{"verdict":"allow","reason":"ok"}' }] } };
+      },
+      delete: async () => ({}),
+    },
+  };
+  const judgeSessions = new Set<string>();
+  const verdict = await runJudge(client, undefined, { kind: "edit", path: "/p/.env", raw: {} }, "add DEBUG", "build", judgeSessions);
+  expect(verdict.verdict).toBe("allow");
+  // "*": false is the only spelling opencode translates into a deny-all
+  // permission rule; an empty record disables nothing (live incident: the
+  // judge read .env on its own).
+  expect(promptBody?.tools).toEqual({ "*": false });
+  expect(judgeSessions.has("ses_judge_1")).toBe(true);
+});
+
+test("runJudge deletes its throwaway session even on failure", async () => {
+  let deleted = false;
+  const client: JudgeClient = {
+    session: {
+      create: async () => ({ data: { id: "ses_judge_2" } }),
+      prompt: async () => {
+        throw new Error("boom");
+      },
+      delete: async () => {
+        deleted = true;
+        return {};
+      },
+    },
+  };
+  await expect(runJudge(client, undefined, { kind: "bash", command: "x", raw: {} }, "", "")).rejects.toThrow("boom");
+  expect(deleted).toBe(true);
+});
+
+test("runJudge times out instead of hanging forever on a stuck prompt", async () => {
+  const client: JudgeClient = {
+    session: {
+      create: async () => ({ data: { id: "ses_judge_3" } }),
+      // Live incident: the judge session's LLM stream hung server-side with
+      // no error and no completion, stranding the permission prompt in the UI.
+      prompt: () => new Promise(() => {}),
+      delete: async () => ({}),
+    },
+  };
+  await expect(
+    runJudge(client, undefined, { kind: "edit", path: "/p/.env", raw: {} }, "", "", undefined, 20),
+  ).rejects.toThrow("judge timed out after 20ms");
 });
 
 test("path safety", () => {

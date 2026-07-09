@@ -37,9 +37,13 @@ export function extractOperation(input: {
     pickString(md, ["command", "cmd", "script", "commandString"]) ??
     (isBashLike(input.type) ? pattern ?? input.title : undefined);
 
+  // Non-bash permissions (edit, read, glob, ...) often carry the target only
+  // in `patterns`, with empty metadata — live-confirmed for `read`, whose
+  // event had `metadata: {}` but `patterns: [".env"]`. Fall back for every
+  // non-bash kind, not just edit-like ones.
   const path =
     pickString(md, ["filePath", "path", "file", "filepath", "target"]) ??
-    (isEditLike(input.type) ? pattern : undefined);
+    (!isBashLike(input.type) ? pattern : undefined);
 
   return { kind: input.type, command, path, raw: md };
 }

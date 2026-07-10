@@ -175,6 +175,17 @@ test("privilege escalation is detected", () => {
   }
 });
 
+test("outside-write and external-link fail CLOSED when worktree is unknown", () => {
+  // A missing worktree must not silently allow escapes (was a fail-open bug).
+  expect(writesOutsideWorktree("echo x > out.txt", undefined)).toBe(true);
+  expect(createsExternalLink("ln -s ./a ./b", undefined)).toBe(true);
+  // /dev/null stays exempt even without a worktree.
+  expect(writesOutsideWorktree("cmd > /dev/null", undefined)).toBe(false);
+  // non-writing / non-link commands are still unaffected.
+  expect(writesOutsideWorktree("ls -la", undefined)).toBe(false);
+  expect(createsExternalLink("ls -la", undefined)).toBe(false);
+});
+
 test("links whose target is outside the worktree are detected", () => {
   for (const cmd of [
     "ln -sf /etc/passwd ./src/passwd-link",

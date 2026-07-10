@@ -11,7 +11,6 @@ export const DEFAULT_PROFILES: Record<string, ProfileSpec> = {
 export const DEFAULT_CONFIG: AutoGuardConfig = {
   enabled: false,
   judgeModel: "inherit",
-  includeHistory: false,
   onError: "deny",
   debug: false,
   profiles: DEFAULT_PROFILES,
@@ -33,10 +32,6 @@ export function resolveConfig(
   const cfg: AutoGuardConfig = {
     enabled: typeof user.enabled === "boolean" ? user.enabled : DEFAULT_CONFIG.enabled,
     judgeModel: user.judgeModel ?? DEFAULT_CONFIG.judgeModel,
-    includeHistory:
-      typeof user.includeHistory === "boolean"
-        ? user.includeHistory
-        : DEFAULT_CONFIG.includeHistory,
     onError: user.onError === "ask" ? "ask" : DEFAULT_CONFIG.onError,
     debug: typeof user.debug === "boolean" ? user.debug : DEFAULT_CONFIG.debug,
     // Merge profiles so users can override a single agent without losing the rest.

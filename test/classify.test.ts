@@ -27,7 +27,7 @@ test("in-project destructive is judged as cleanup in auto, asked in strict", () 
   expect(classifyByRules(bash("git clean -fd"), p("auto"), WT)).toEqual({ action: "judge", category: "cleanup" });
   expect(classifyByRules(bash("rm -rf build"), p("strict"), WT).action).toBe("ask");
   // ...and per-profile override wins over the mode default.
-  expect(classifyByRules(bash("rm -rf build"), p("auto", { cleanup: "ask" }), WT).action).toBe("ask");
+  expect(classifyByRules(bash("rm -rf build"), p("auto", { inProjectDestructive: "ask" }), WT).action).toBe("ask");
 });
 
 test("destructive aimed outside the project stays catastrophic", () => {
@@ -59,16 +59,18 @@ test("in-project edits: auto allows, strict judges", () => {
   expect(classifyByRules(edit(`${WT}/src/a.ts`), p("strict"), WT)).toEqual({ action: "judge", category: "gray" });
 });
 
-test("secret-file edits: append-only judged, rewrites ask (or deny per profile)", () => {
+test("secret-file edits: append-only judged, rewrites always ask (headless collapses via pendingFallback)", () => {
   expect(classifyByRules(edit(`${WT}/.env`, APPEND_DIFF), p("auto"), WT)).toEqual({
     action: "judge",
     category: "secret-append",
   });
   expect(classifyByRules(edit(`${WT}/.env`, REWRITE_DIFF), p("auto"), WT).action).toBe("ask");
   expect(classifyByRules(edit(`${WT}/.env`), p("auto"), WT).action).toBe("ask"); // no diff = worst case
-  expect(classifyByRules(edit(`${WT}/.env`, REWRITE_DIFF), p("auto", { secretRewrite: "deny" }), WT)).toEqual({
-    action: "deny",
-    reason: REASONS.secretRewrite,
+  // rewrites are never auto-denied by a knob anymore; a headless profile turns
+  // the ask into a deny via pendingFallback (covered in the finalizeAsk test).
+  expect(finalizeAsk(p("auto", { pendingFallback: "deny" }))).toEqual({
+    decision: "deny",
+    reason: REASONS.headlessAsk,
   });
   expect(classifyByRules(edit(`${WT}/.env`, APPEND_DIFF), p("strict"), WT).action).toBe("ask");
 });

@@ -1,4 +1,4 @@
-import type { Operation, ProfileSpec } from "./types.js";
+import type { GrayRoute, Operation, ProfileSpec } from "./types.js";
 import { isBashLike, isEditLike } from "./extract.js";
 import {
   classifyDestructive,
@@ -41,8 +41,6 @@ export const REASONS = {
     "auto-guard: reading secret values is blocked. To see which keys exist, run `cut -d= -f1 <file>` (auto-approved). If you need an actual value, ask the user to provide it or make the change themselves.",
   secretBash:
     "auto-guard: commands touching secret files are blocked. List keys with `cut -d= -f1 <file>` (auto-approved), add new lines with a literal append like `echo 'KEY=value' >> <file>` (auto-approvable), and ask the user directly if you need a secret's value or must change an existing line.",
-  secretRewrite:
-    "auto-guard: edits that modify or remove existing lines in a secret file are never auto-approved. Describe the exact change in chat and let the user apply or approve it.",
   secretEnv:
     "auto-guard: commands that read secret-looking environment variables (API keys, tokens, passwords, DB URLs) are blocked — their values would flow into output the model can see. If you need to know whether a var is set, ask the user; do not print its value.",
   envDump:
@@ -57,9 +55,20 @@ export const REASONS = {
     "auto-guard: this action needs human approval, but this session runs headless with nobody to answer — denied. Explain in your reply what you need and why, so the user can act on it.",
 } as const;
 
-const cleanupRoute = (p: ProfileSpec) => p.cleanup ?? (p.mode === "strict" ? "ask" : "judge");
-const secretAppendRoute = (p: ProfileSpec) => p.secretAppend ?? (p.mode === "strict" ? "ask" : "judge");
-const secretRewriteRoute = (p: ProfileSpec) => p.secretRewrite ?? "ask";
+/**
+ * Route a gray-zone category to the judge or a human ask. A per-profile
+ * override wins; otherwise the mode default applies (strict is conservative
+ * and asks; auto/passthrough defer to the judge). One helper for every
+ * category so the three call sites read identically.
+ */
+function routeGray(
+  override: GrayRoute | undefined,
+  mode: ProfileSpec["mode"],
+  category: JudgeCategory,
+): RuleDecision {
+  const route = override ?? (mode === "strict" ? "ask" : "judge");
+  return route === "judge" ? { action: "judge", category } : { action: "ask" };
+}
 
 /**
  * The pure, synchronous decision stage. No I/O, no model calls — fully unit
@@ -88,11 +97,7 @@ export function classifyByRules(
     if (profile.mode === "readonly") return { action: "deny", reason: REASONS.readonly };
     // In-project destruction is a judgment call on intent ("clean the build
     // dir" should just work), not an automatic deny.
-    if (tier === "cleanup") {
-      return cleanupRoute(profile) === "judge"
-        ? { action: "judge", category: "cleanup" }
-        : { action: "ask" };
-    }
+    if (tier === "cleanup") return routeGray(profile.inProjectDestructive, profile.mode, "cleanup");
     // Secret env-var reads and full env dumps leak values into model-visible
     // output — deterministic deny with steering, checked BEFORE the judge
     // (a live judge allowed `echo "${API_KEY:-not set}"` on user say-so).
@@ -103,11 +108,8 @@ export function classifyByRules(
     // of an append-only diff — judged on intent, not blocked. (The edit tool
     // must read before editing and secret reads are blocked, so this is the
     // agent's one reliable way to add a line to .env when asked to.)
-    if (isSensitiveAppend(op.command)) {
-      return secretAppendRoute(profile) === "judge"
-        ? { action: "judge", category: "secret-append" }
-        : { action: "ask" };
-    }
+    if (isSensitiveAppend(op.command))
+      return routeGray(profile.secretAppend, profile.mode, "secret-append");
     // Not provably read-only AND aimed at secret material: deny with steering
     // (the safe read-only case, e.g. `cut -d= -f1 .env`, was allowed above).
     if (op.command && touchesSensitivePath(op.command))
@@ -127,15 +129,11 @@ export function classifyByRules(
   if (isEditLike(op.kind)) {
     if (op.path && isSensitivePath(op.path)) {
       // Append-only diffs can't destroy or move an existing secret → intent
-      // decides. Anything touching existing lines is a human's call.
-      if (isAppendOnlyDiff(op.diff)) {
-        return secretAppendRoute(profile) === "judge"
-          ? { action: "judge", category: "secret-append" }
-          : { action: "ask" };
-      }
-      return secretRewriteRoute(profile) === "deny"
-        ? { action: "deny", reason: REASONS.secretRewrite }
-        : { action: "ask" };
+      // decides. Anything touching existing lines is always a human's call
+      // (never auto-decided); a headless profile collapses that ask to a
+      // deny via pendingFallback, which subsumes the old secretRewrite knob.
+      if (isAppendOnlyDiff(op.diff)) return routeGray(profile.secretAppend, profile.mode, "secret-append");
+      return { action: "ask" };
     }
     if (profile.mode === "auto" && isInProjectEdit(op.path, worktree)) return { action: "allow" };
     return { action: "judge", category: "gray" };

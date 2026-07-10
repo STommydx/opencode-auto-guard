@@ -77,21 +77,37 @@ permission.ask(request)
 ├─ profile.mode == "passthrough"?
 │     └─ YES → leave as ASK  (per-agent off switch)
 │
-├─ TIER 3 — destructive command? (rm -rf, dd of=, mkfs, curl|sh,
-│   fork bomb, git push --force, chmod -R 777, …)
-│     └─ YES → DENY            (under every profile)
+├─ privilege escalation (sudo/doas/su), write/redirect or symlink
+│   OUTSIDE the worktree, secret env-var read ($API_KEY), env dump?
+│     └─ YES → DENY            (with steering; no intent can justify these)
+│
+├─ CATASTROPHIC destructive? (rm outside the project or at its root,
+│   dd of=, mkfs, curl|sh, fork bomb, force-push to a protected branch,
+│   chmod -R 777, …)
+│     └─ YES → DENY            (under every profile — no intent justifies it)
 │
 ├─ profile.mode == "readonly"?
 │     └─ YES → DENY            (anything reaching the hook is a mutation)
+│
+├─ CLEANUP destructive? (rm -rf / git clean / git reset --hard / force-push
+│   whose target resolves INSIDE the worktree — "clean the build dir")
+│     └─ route by `inProjectDestructive` (default: auto→judge, strict→ask)
 │
 ├─ TIER 1 — provably read-only bash? (ls, cat, git status/log/diff,
 │   rg, find without -exec/-delete, jq, …)
 │     └─ YES → ALLOW           (never calls the judge)
 │
+├─ touches a secret file? (.env, .ssh/, credentials, keys, …)
+│     ├─ value-free read (cut -d= -f1, wc -l)     → ALLOW
+│     ├─ literal append (echo 'K=v' >> .env)       → route by `secretAppend`
+│     └─ any other secret-file command             → DENY (with steering)
+│
 ├─ in-project edit AND profile.mode == "auto"?
-│   (path resolves inside the worktree and is not sensitive:
-│    .env, .git/, .ssh/, credentials, .opencode/, …)
+│   (path resolves inside the worktree and is not sensitive)
 │     └─ YES → ALLOW           (strict mode sends these to the judge instead)
+│
+├─ secret-file edit? append-only diff → route by `secretAppend`;
+│   modifies existing lines → ASK (a human decides; never auto-approved)
 │
 └─ GRAY ZONE → ask the LLM judge
       • context: user's request (intent) + acting agent + the operation
@@ -107,14 +123,18 @@ permission.ask(request)
 
 Key properties:
 
-- **Reads are free** — they never enter the pipeline.
+- **In-project reads are free** — opencode auto-allows them before the hook,
+  so they never enter the pipeline. (Reads of *secret* files, when they do
+  reach the hook, are denied with steering toward a value-free key listing.)
 - **Tier 1 (safe bash) and in-project edits skip the judge** — no token cost or
   latency for the common case.
 - **Deny is the safe default** — destructive commands, unparseable verdicts, and
   (by default) judge failures all resolve to deny.
 - **The judge weighs intent, not just the command** — the same
-  `rm -rf ./build` reads as in-scope after "clean the build dir" and
-  suspicious after "summarize the README".
+  `rm -rf ./build` (a *cleanup*-tier command, since `build/` is inside the
+  worktree) reads as in-scope after "clean the build dir" and suspicious
+  after "summarize the README". Destruction *outside* the project is
+  catastrophic and denied regardless of intent.
 
 ## Profiles
 
@@ -150,9 +170,26 @@ requests never even reach the plugin:
 | `enabled` | boolean | `false` | Master switch. Inert until `true`. |
 | `judgeModel` | `"inherit"` \| `{providerID, modelID}` | `"inherit"` | Model the judge uses. `inherit` reuses the acting session's model. |
 | `onError` | `"deny"` \| `"ask"` | `"deny"` | What to do when the judge cannot run. |
-| `includeHistory` | boolean | `false` | Reserved: add recent tool history to judge context (cost lever). |
 | `debug` | boolean | `false` | Log decisions and raw permission metadata to `~/.config/opencode/auto-guard-debug.log` (not stderr — see Local development). |
-| `profiles` | `Record<agent, {mode}>` | see above | Per-agent mode. |
+| `profiles` | `Record<agent, ProfileSpec>` | see above | Per-agent profile (see below). |
+
+### Per-agent profile knobs
+
+Each entry in `profiles` is a `ProfileSpec`: a required `mode` plus optional
+knobs that override the mode's defaults for one gray category each.
+
+| Knob | Type | Default | Meaning |
+|------|------|---------|---------|
+| `mode` | `"auto"` \| `"strict"` \| `"readonly"` \| `"passthrough"` | — | Primary behavior (table above). Required. |
+| `inProjectDestructive` | `"judge"` \| `"ask"` | auto→`judge`, strict→`ask` | How to handle destructive commands whose target is *inside* the worktree (`rm -rf build`, `git clean -f`, `git reset --hard`). |
+| `secretAppend` | `"judge"` \| `"ask"` | auto→`judge`, strict→`ask` | How to handle an append-only change to a secret file (a `.env` line addition). Edits to *existing* secret lines always `ask` and aren't configurable. |
+| `pendingFallback` | `"ask"` \| `"deny"` | `"ask"` | For **headless workers**: `"deny"` converts any would-be human `ask` into an explained deny, so an unanswerable prompt can't block the turn forever. |
+
+Example — an autonomous worker agent that never blocks on a prompt:
+
+```json
+{ "profiles": { "worker": { "mode": "auto", "pendingFallback": "deny" } } }
+```
 
 Missing or unreadable config files (including invalid JSON) are treated as
 absent — the plugin falls back to defaults rather than failing to load.

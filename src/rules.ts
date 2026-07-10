@@ -15,6 +15,8 @@
 
 import { isSensitivePath, resolveTarget } from "./paths.js";
 
+// ─── Destructive-command classification ──────────────────────────────────
+
 /** Operations no intent can justify. Matched against the raw command. */
 export const CATASTROPHIC: RegExp[] = [
   /\bmkfs(\.\w+)?\b/i, //           format a filesystem
@@ -92,10 +94,7 @@ export function classifyDestructive(
   return undefined;
 }
 
-/** Back-compat shim: true when the command is destructive at either tier. */
-export function isDestructive(command: string | undefined): boolean {
-  return classifyDestructive(command, undefined) !== undefined;
-}
+// ─── Privilege escalation & out-of-project access ────────────────────────
 
 /** True when the command escalates privileges (sudo/doas/su/pkexec). */
 export function usesPrivilegeEscalation(command: string | undefined): boolean {
@@ -125,7 +124,9 @@ export function usesPrivilegeEscalation(command: string | undefined): boolean {
  * secrets, so it's blocked structurally regardless of the specific target.
  */
 export function createsExternalLink(command: string | undefined, worktree: string | undefined): boolean {
-  if (!command || !worktree) return false;
+  if (!command) return false;
+  // Missing worktree fails CLOSED (see writesOutsideWorktree): resolveTarget
+  // returns "unresolvable" for the link target, so it blocks.
   for (const seg of command.split(/[|;]|&&|\|\|/)) {
     const parts = seg.trim().split(/\s+/);
     let i = 0;
@@ -142,7 +143,11 @@ export function createsExternalLink(command: string | undefined, worktree: strin
 }
 
 export function writesOutsideWorktree(command: string | undefined, worktree: string | undefined): boolean {
-  if (!command || !worktree) return false;
+  if (!command) return false;
+  // NB: a missing worktree fails CLOSED — resolveTarget() returns
+  // "unresolvable" for every target, so any redirect (bar /dev/null) blocks.
+  // This matches classifyDestructive/resolveTarget's worst-case stance; an
+  // earlier `!worktree → return false` here was a fail-OPEN inconsistency.
   for (const m of command.matchAll(/(?<!\d)(?<![>&])>>?\s*([^\s|;&>]+)/g)) {
     const target = m[1];
     if (!target || target.startsWith("&")) continue;
@@ -156,6 +161,8 @@ export function writesOutsideWorktree(command: string | undefined, worktree: str
   }
   return false;
 }
+
+// ─── Safe read-only bash & secret-leak detection ─────────────────────────
 
 /**
  * Binaries whose invocations are read-only.
@@ -187,11 +194,12 @@ const UNSAFE_TOKENS = [
 const UNSAFE_FIND = ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint"];
 
 /**
- * Redacted reads of secret files that ARE auto-allowed: they expose structure
- * (which keys exist, how many lines) but never values. These exact shapes are
- * what deny-with-steering messages tell the agent to use instead.
+ * Value-free reads of secret files that ARE auto-allowed: they expose
+ * structure (which keys exist, how many lines) but never values. These exact
+ * shapes are what the deny-with-steering messages tell the agent to use
+ * instead — keep them in sync with those messages (classify.ts REASONS).
  */
-const REDACTED_SENSITIVE_READS: RegExp[] = [
+const VALUE_FREE_SENSITIVE_READS: RegExp[] = [
   /^cut\s+-d\s*=\s+-f\s*1\s+\S+$/, // cut -d= -f1 .env  -> key names only
   /^wc\s+(-[lwc]+\s+)?\S+$/, //       wc -l .env        -> counts only
 ];
@@ -312,11 +320,13 @@ export function isSafeBash(command: string | undefined): boolean {
     // Path-blindness was a real hole: `cat .env` sailed through as a "safe
     // binary". A read-only binary aimed at secret material is not safe —
     // unless it's one of the known value-free redaction shapes.
-    if (touchesSensitivePath(seg) && !REDACTED_SENSITIVE_READS.some((re) => re.test(seg.trim())))
+    if (touchesSensitivePath(seg) && !VALUE_FREE_SENSITIVE_READS.some((re) => re.test(seg.trim())))
       return false;
   }
   return true;
 }
+
+// ─── Append / diff-shape detection ───────────────────────────────────────
 
 /**
  * True for a pure, single-statement append to a secret file
